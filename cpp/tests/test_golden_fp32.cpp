@@ -1,5 +1,8 @@
 #include "edgequant/model_fp32.hpp"
 
+#include "edgequant/model_fp32.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <fstream>

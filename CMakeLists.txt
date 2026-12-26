@@ -15,6 +15,7 @@ target_include_directories(edgequant_core PUBLIC
 )
 
 if(MSVC)
+    add_compile_options(/utf-8)
     target_compile_options(edgequant_core PRIVATE /W4)
 else()
     target_compile_options(edgequant_core PRIVATE -Wall -Wextra -Wpedantic)
