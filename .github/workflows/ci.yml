@@ -1,0 +1,36 @@
+name: C++17 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cmake_flags: ""
+          - os: windows-latest
+            cmake_flags: '-DCMAKE_CXX_FLAGS="/utf-8"'
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: bash
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_flags }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Golden Regression Tests (FP32 & Bit-Exact INT8)
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure -V
