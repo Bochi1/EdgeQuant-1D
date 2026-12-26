@@ -14,8 +14,7 @@ bool read_exact(std::ifstream& ifs, T* dst, std::size_t count) {
     return static_cast<bool>(ifs.read(reinterpret_cast<char*>(dst), bytes));
 }
 
-// 融合算子：INT8 Conv1D + INT32 Bias + ReLU + 定点 Requantization -> INT8 [0, 127]
-void conv1d_relu_int8(
+void conv1d_relu_int8_scalar(
     const std::int8_t* input,
     const std::int8_t* weight,
     const std::int32_t* bias,
@@ -62,7 +61,6 @@ void conv1d_relu_int8(
     }
 }
 
-// MaxPool1d (k=2, stride=2)：直接比较 int8，缩放因子不变
 void max_pool1d_2_int8(const std::int8_t* input, std::int8_t* output, int channels, int in_len) {
     const int out_len = in_len / 2;
     for (int c = 0; c < channels; ++c) {
@@ -74,7 +72,6 @@ void max_pool1d_2_int8(const std::int8_t* input, std::int8_t* output, int channe
     }
 }
 
-// GlobalAvgPool1d (len=32)：求和后 (sum + 16) >> 5，零除法指令
 void global_avg_pool1d_32_int8(const std::int8_t* input, std::int8_t* output, int channels) {
     constexpr int kLen = 32;
     for (int c = 0; c < channels; ++c) {
@@ -88,7 +85,6 @@ void global_avg_pool1d_32_int8(const std::int8_t* input, std::int8_t* output, in
     }
 }
 
-// 全连接层：INT8 -> Q10 定点 INT32 Logits（正负对称四舍五入）
 void linear_int8_to_q10(
     const std::int8_t* input,
     const std::int8_t* weight,
@@ -110,17 +106,157 @@ void linear_int8_to_q10(
         const int sh = shift[oc];
         const std::int64_t round_offset = (sh > 0) ? (std::int64_t{1} << (sh - 1)) : std::int64_t{0};
 
-        std::int64_t res = 0;
-        if (prod >= 0) {
-            res = (prod + round_offset) >> sh;
-        } else {
-            res = -((-prod + round_offset) >> sh);
-        }
+        const std::int64_t res = (prod >= 0)
+            ? ((prod + round_offset) >> sh)
+            : -((-prod + round_offset) >> sh);
         output[oc] = static_cast<std::int32_t>(res);
     }
 }
 
+template <typename ConvFn>
+void run_int8_pipeline(
+    ConvFn conv_fn,
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    std::int32_t* logits_q10_out
+) {
+    conv_fn(
+        input_q, weights.conv1_w.data(), weights.conv1_b.data(),
+        weights.conv1_mult.data(), weights.conv1_shift.data(), ws.buf_a.data(),
+        kInputChannels, kConv1OutC, kInputLength, kConv1K, kConv1Pad
+    );
+    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv1OutC, kInputLength);
+
+    conv_fn(
+        ws.buf_b.data(), weights.conv2_w.data(), weights.conv2_b.data(),
+        weights.conv2_mult.data(), weights.conv2_shift.data(), ws.buf_a.data(),
+        kConv1OutC, kConv2OutC, kPool1Len, kConv2K, kConv2Pad
+    );
+    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv2OutC, kPool1Len);
+
+    conv_fn(
+        ws.buf_b.data(), weights.conv3_w.data(), weights.conv3_b.data(),
+        weights.conv3_mult.data(), weights.conv3_shift.data(), ws.buf_a.data(),
+        kConv2OutC, kConv3OutC, kPool2Len, kConv3K, kConv3Pad
+    );
+    global_avg_pool1d_32_int8(ws.buf_a.data(), ws.buf_b.data(), kConv3OutC);
+
+    linear_int8_to_q10(
+        ws.buf_b.data(), weights.fc_w.data(), weights.fc_b.data(),
+        weights.fc_mult.data(), weights.fc_shift.data(), logits_q10_out,
+        kConv3OutC, kNumClasses
+    );
+}
+
+template <typename ConvFn>
+void run_int8_trace_pipeline(
+    ConvFn conv_fn,
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    TraceINT8& trace
+) {
+    conv_fn(
+        input_q, weights.conv1_w.data(), weights.conv1_b.data(),
+        weights.conv1_mult.data(), weights.conv1_shift.data(), ws.buf_a.data(),
+        kInputChannels, kConv1OutC, kInputLength, kConv1K, kConv1Pad
+    );
+    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv1OutC, kInputLength);
+    std::copy_n(ws.buf_b.data(), kPool1Size, trace.after_pool1.data());
+
+    conv_fn(
+        ws.buf_b.data(), weights.conv2_w.data(), weights.conv2_b.data(),
+        weights.conv2_mult.data(), weights.conv2_shift.data(), ws.buf_a.data(),
+        kConv1OutC, kConv2OutC, kPool1Len, kConv2K, kConv2Pad
+    );
+    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv2OutC, kPool1Len);
+    std::copy_n(ws.buf_b.data(), kPool2Size, trace.after_pool2.data());
+
+    conv_fn(
+        ws.buf_b.data(), weights.conv3_w.data(), weights.conv3_b.data(),
+        weights.conv3_mult.data(), weights.conv3_shift.data(), ws.buf_a.data(),
+        kConv2OutC, kConv3OutC, kPool2Len, kConv3K, kConv3Pad
+    );
+    std::copy_n(ws.buf_a.data(), kConv3ReluSize, trace.after_conv3_relu.data());
+
+    global_avg_pool1d_32_int8(ws.buf_a.data(), ws.buf_b.data(), kConv3OutC);
+    std::copy_n(ws.buf_b.data(), kGapSize, trace.after_gap.data());
+
+    linear_int8_to_q10(
+        ws.buf_b.data(), weights.fc_w.data(), weights.fc_b.data(),
+        weights.fc_mult.data(), weights.fc_shift.data(), trace.logits_q10.data(),
+        kConv3OutC, kNumClasses
+    );
+}
+
 }  // namespace
+
+namespace detail {
+
+void conv1d_relu_int8_opt(
+    const std::int8_t* input,
+    const std::int8_t* weight,
+    const std::int32_t* bias,
+    const std::int32_t* mult,
+    const std::int32_t* shift,
+    std::int8_t* output,
+    int c_in,
+    int c_out,
+    int len,
+    int kernel_size,
+    int padding
+) {
+    for (int oc = 0; oc < c_out; ++oc) {
+        const std::int32_t b = bias[oc];
+        alignas(32) std::int32_t acc[kInputLength];
+        for (int t = 0; t < len; ++t) {
+            acc[t] = b;
+        }
+
+        const std::int8_t* w_oc = weight + static_cast<std::size_t>(oc) * c_in * kernel_size;
+        for (int ic = 0; ic < c_in; ++ic) {
+            const std::int8_t* in_ic = input + static_cast<std::size_t>(ic) * len;
+            const std::int8_t* w_k = w_oc + static_cast<std::size_t>(ic) * kernel_size;
+
+            for (int ki = 0; ki < kernel_size; ++ki) {
+                const std::int32_t w_val = static_cast<std::int32_t>(w_k[ki]);
+                if (w_val == 0) {
+                    continue;
+                }
+
+                const int offset  = ki - padding;
+                const int t_start = (offset < 0) ? -offset : 0;
+                const int t_end   = (offset > 0) ? (len - offset) : len;
+                const int count   = t_end - t_start;
+
+                const std::int8_t* in_seg = in_ic + (t_start + offset);
+                std::int32_t* acc_seg = acc + t_start;
+
+                for (int i = 0; i < count; ++i) {
+                    acc_seg[i] += static_cast<std::int32_t>(in_seg[i]) * w_val;
+                }
+            }
+        }
+
+        const std::int64_t m = static_cast<std::int64_t>(mult[oc]);
+        const int sh = shift[oc];
+        const std::int64_t round_offset = (sh > 0) ? (std::int64_t{1} << (sh - 1)) : std::int64_t{0};
+        std::int8_t* out_oc = output + static_cast<std::size_t>(oc) * len;
+
+        for (int t = 0; t < len; ++t) {
+            const std::int32_t v = acc[t];
+            if (v <= 0) {
+                out_oc[t] = 0;
+            } else {
+                const std::int64_t q = (static_cast<std::int64_t>(v) * m + round_offset) >> sh;
+                out_oc[t] = static_cast<std::int8_t>(q > 127 ? 127 : q);
+            }
+        }
+    }
+}
+
+}  // namespace detail
 
 bool load_weights_int8(const std::string& path, WeightsINT8& weights) {
     std::ifstream ifs(path, std::ios::binary);
@@ -174,36 +310,7 @@ void forward_int8(
     const std::int8_t* input_q,
     std::int32_t* logits_q10_out
 ) {
-    // Stage 1: input_q(9x128) -> buf_a(32x128) -> buf_b(32x64)
-    conv1d_relu_int8(
-        input_q, weights.conv1_w.data(), weights.conv1_b.data(),
-        weights.conv1_mult.data(), weights.conv1_shift.data(), ws.buf_a.data(),
-        kInputChannels, kConv1OutC, kInputLength, kConv1K, kConv1Pad
-    );
-    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv1OutC, kInputLength);
-
-    // Stage 2: buf_b(32x64) -> buf_a(48x64) -> buf_b(48x32)
-    conv1d_relu_int8(
-        ws.buf_b.data(), weights.conv2_w.data(), weights.conv2_b.data(),
-        weights.conv2_mult.data(), weights.conv2_shift.data(), ws.buf_a.data(),
-        kConv1OutC, kConv2OutC, kPool1Len, kConv2K, kConv2Pad
-    );
-    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv2OutC, kPool1Len);
-
-    // Stage 3: buf_b(48x32) -> buf_a(64x32) -> buf_b(64)
-    conv1d_relu_int8(
-        ws.buf_b.data(), weights.conv3_w.data(), weights.conv3_b.data(),
-        weights.conv3_mult.data(), weights.conv3_shift.data(), ws.buf_a.data(),
-        kConv2OutC, kConv3OutC, kPool2Len, kConv3K, kConv3Pad
-    );
-    global_avg_pool1d_32_int8(ws.buf_a.data(), ws.buf_b.data(), kConv3OutC);
-
-    // Stage 4: buf_b(64) -> logits_q10_out(6)
-    linear_int8_to_q10(
-        ws.buf_b.data(), weights.fc_w.data(), weights.fc_b.data(),
-        weights.fc_mult.data(), weights.fc_shift.data(), logits_q10_out,
-        kConv3OutC, kNumClasses
-    );
+    run_int8_pipeline(conv1d_relu_int8_scalar, weights, ws, input_q, logits_q10_out);
 }
 
 void forward_int8_with_trace(
@@ -212,37 +319,43 @@ void forward_int8_with_trace(
     const std::int8_t* input_q,
     TraceINT8& trace
 ) {
-    conv1d_relu_int8(
-        input_q, weights.conv1_w.data(), weights.conv1_b.data(),
-        weights.conv1_mult.data(), weights.conv1_shift.data(), ws.buf_a.data(),
-        kInputChannels, kConv1OutC, kInputLength, kConv1K, kConv1Pad
-    );
-    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv1OutC, kInputLength);
-    std::copy_n(ws.buf_b.data(), kPool1Size, trace.after_pool1.data());
+    run_int8_trace_pipeline(conv1d_relu_int8_scalar, weights, ws, input_q, trace);
+}
 
-    conv1d_relu_int8(
-        ws.buf_b.data(), weights.conv2_w.data(), weights.conv2_b.data(),
-        weights.conv2_mult.data(), weights.conv2_shift.data(), ws.buf_a.data(),
-        kConv1OutC, kConv2OutC, kPool1Len, kConv2K, kConv2Pad
-    );
-    max_pool1d_2_int8(ws.buf_a.data(), ws.buf_b.data(), kConv2OutC, kPool1Len);
-    std::copy_n(ws.buf_b.data(), kPool2Size, trace.after_pool2.data());
+void forward_int8_opt(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    std::int32_t* logits_q10_out
+) {
+    run_int8_pipeline(detail::conv1d_relu_int8_opt, weights, ws, input_q, logits_q10_out);
+}
 
-    conv1d_relu_int8(
-        ws.buf_b.data(), weights.conv3_w.data(), weights.conv3_b.data(),
-        weights.conv3_mult.data(), weights.conv3_shift.data(), ws.buf_a.data(),
-        kConv2OutC, kConv3OutC, kPool2Len, kConv3K, kConv3Pad
-    );
-    std::copy_n(ws.buf_a.data(), kConv3ReluSize, trace.after_conv3_relu.data());
+void forward_int8_opt_with_trace(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    TraceINT8& trace
+) {
+    run_int8_trace_pipeline(detail::conv1d_relu_int8_opt, weights, ws, input_q, trace);
+}
 
-    global_avg_pool1d_32_int8(ws.buf_a.data(), ws.buf_b.data(), kConv3OutC);
-    std::copy_n(ws.buf_b.data(), kGapSize, trace.after_gap.data());
+void forward_int8_avx2(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    std::int32_t* logits_q10_out
+) {
+    run_int8_pipeline(detail::conv1d_relu_int8_avx2, weights, ws, input_q, logits_q10_out);
+}
 
-    linear_int8_to_q10(
-        ws.buf_b.data(), weights.fc_w.data(), weights.fc_b.data(),
-        weights.fc_mult.data(), weights.fc_shift.data(), trace.logits_q10.data(),
-        kConv3OutC, kNumClasses
-    );
+void forward_int8_avx2_with_trace(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    TraceINT8& trace
+) {
+    run_int8_trace_pipeline(detail::conv1d_relu_int8_avx2, weights, ws, input_q, trace);
 }
 
 int argmax_i32(const std::int32_t* data, int size) {

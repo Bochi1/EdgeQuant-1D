@@ -33,7 +33,6 @@ struct WeightsINT8 {
     std::array<std::int32_t, kNumClasses>                           fc_shift{};
 };
 
-// 静态乒乓 INT8 激活缓存：4096 + 2048 = 6144 bytes (6.00 KB)，相比 FP32 压缩 4x
 struct WorkspaceINT8 {
     static constexpr std::size_t kBufASize = kConv1OutC * kInputLength;  // 4096 bytes
     static constexpr std::size_t kBufBSize = kConv1OutC * kPool1Len;     // 2048 bytes
@@ -50,6 +49,38 @@ struct TraceINT8 {
     std::array<std::int32_t, kNumClasses>    logits_q10{};
 };
 
+namespace detail {
+
+void conv1d_relu_int8_opt(
+    const std::int8_t* input,
+    const std::int8_t* weight,
+    const std::int32_t* bias,
+    const std::int32_t* mult,
+    const std::int32_t* shift,
+    std::int8_t* output,
+    int c_in,
+    int c_out,
+    int len,
+    int kernel_size,
+    int padding
+);
+
+void conv1d_relu_int8_avx2(
+    const std::int8_t* input,
+    const std::int8_t* weight,
+    const std::int32_t* bias,
+    const std::int32_t* mult,
+    const std::int32_t* shift,
+    std::int8_t* output,
+    int c_in,
+    int c_out,
+    int len,
+    int kernel_size,
+    int padding
+);
+
+}  // namespace detail
+
 bool load_weights_int8(const std::string& path, WeightsINT8& weights);
 
 void quantize_input_fp32_to_int8(
@@ -59,7 +90,6 @@ void quantize_input_fp32_to_int8(
     float input_scale
 );
 
-// 纯整数推理热路径（零浮点指令、零堆分配）
 void forward_int8(
     const WeightsINT8& weights,
     WorkspaceINT8& ws,
@@ -68,6 +98,36 @@ void forward_int8(
 );
 
 void forward_int8_with_trace(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    TraceINT8& trace
+);
+
+void forward_int8_opt(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    std::int32_t* logits_q10_out
+);
+
+void forward_int8_opt_with_trace(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    TraceINT8& trace
+);
+
+bool is_avx2_enabled();
+
+void forward_int8_avx2(
+    const WeightsINT8& weights,
+    WorkspaceINT8& ws,
+    const std::int8_t* input_q,
+    std::int32_t* logits_q10_out
+);
+
+void forward_int8_avx2_with_trace(
     const WeightsINT8& weights,
     WorkspaceINT8& ws,
     const std::int8_t* input_q,
